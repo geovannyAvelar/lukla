@@ -15,7 +15,6 @@ import (
 
 	"github.com/mazznoer/colorgrad"
 
-	"github.com/apeyroux/gosm"
 	"github.com/geovannyAvelar/lukla/srtm"
 	"github.com/nfnt/resize"
 	"github.com/petoc/hgt"
@@ -194,12 +193,7 @@ func (t *Generator) GetTileHeightmapFormat(ctx context.Context, z, x, y, resolut
 		return byteArray, nil
 	}
 
-	osmTile := gosm.NewTileWithXY(x, y, z)
-	lat, lon := osmTile.Num2deg()
-
-	tileSide := calculateTileSizeKm(z) * 1000
-
-	byteArray, err = t.CreateHeightMapImage(ctx, lat, lon, tileSide,
+	byteArray, err = t.createTileImage(ctx, z, x, y,
 		ResolutionConfig{Width: resolution, Height: resolution, ForceInterpolation: true,
 			IgnoreWhenOriginalImageIsSmaller: false, Format: format})
 
@@ -275,6 +269,8 @@ func samplingStride(side float64, conf ResolutionConfig) int {
 	return stride
 }
 
+// CreateHeightMapImage renders a heightmap of a square `side` meters wide whose
+// upper-left corner is (lat, lon), walking geodesically south and east.
 func (t *Generator) CreateHeightMapImage(ctx context.Context, lat, lon float64, side float64,
 	conf ResolutionConfig) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -283,17 +279,57 @@ func (t *Generator) CreateHeightMapImage(ctx context.Context, lat, lon float64, 
 
 	stride := samplingStride(side, conf)
 
-	// step is the number of samples createHeightProfile will actually produce
-	// along each axis: ceil(side/stride), matching its loop condition
-	// `x < int(side)` (a half-open interval - side itself is excluded, see
-	// createHeightProfile's doc comment). Floor division here used to
-	// under-count whenever side wasn't an exact multiple of stride, and
-	// image.RGBA.Set silently drops any sample landing outside an
-	// under-sized buffer instead of erroring, so the overshoot sample(s)
-	// were being discarded rather than rendered. The buffer is sized to
-	// exactly the samples that will be written - no other adjustment.
-	step := (int(side) + stride - 1) / stride
+	// step is the number of samples createHeightProfile produces along each
+	// axis: ceil(side/stride), matching its half-open [0, side) loop.
+	step := (int(math.Ceil(side)) + stride - 1) / stride
 
+	geo := func(w, h int) *GeoReference { return geoReference(lat, lon, side, w, h) }
+
+	return t.renderHeightmap(ctx, step, geodesicSquareSampler(lat, lon, stride), conf, geo,
+		fmt.Sprintf("coordinates (%f, %f)", lat, lon))
+}
+
+// createTileImage renders the OSM (Web Mercator) tile z/x/y. Each sample is
+// placed at its own position inside the tile's Web Mercator bounds, so the
+// image covers exactly the tile's ground area and lines up with its
+// neighbours at every latitude and zoom level.
+func (t *Generator) createTileImage(ctx context.Context, z, x, y int, conf ResolutionConfig) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	north, west := tileCorner(z, float64(x), float64(y))
+	south, east := tileCorner(z, float64(x+1), float64(y+1))
+
+	// The sampling grid's density follows the tile's real ground width
+	// (taken at its center latitude), not the equatorial width.
+	side := tileGroundWidthMeters(z, (north+south)/2)
+	stride := samplingStride(side, conf)
+	step := (int(math.Ceil(side)) + stride - 1) / stride
+
+	sampler := func(n int) func(row, col int) (float64, float64) {
+		return func(row, col int) (float64, float64) {
+			return tileSamplePoint(z, x, y, n, row, col)
+		}
+	}
+
+	// The GeoTIFF georeference is a linear lat/lon grid over the tile's
+	// bounds; Web Mercator rows aren't exactly linear in latitude, but the
+	// difference is negligible at the zoom levels the DEM is meaningful at.
+	geo := func(w, h int) *GeoReference {
+		return &GeoReference{Lat: north, Lon: west,
+			PixelSizeLat: (north - south) / float64(h), PixelSizeLon: (east - west) / float64(w)}
+	}
+
+	return t.renderHeightmap(ctx, step, sampler, conf, geo, fmt.Sprintf("tile (%d, %d, %d)", x, y, z))
+}
+
+// renderHeightmap samples a step*step grid (positions given by
+// sampler(step)) and encodes it in conf.Format, resizing to conf's
+// resolution when needed.
+func (t *Generator) renderHeightmap(ctx context.Context, step int,
+	sampler func(n int) func(row, col int) (float64, float64),
+	conf ResolutionConfig, geo func(w, h int) *GeoReference, desc string) ([]byte, error) {
 	upLeft := image.Point{}
 	lowRight := image.Point{X: step, Y: step}
 
@@ -311,7 +347,7 @@ func (t *Generator) CreateHeightMapImage(ctx context.Context, lat, lon float64, 
 		}
 	}
 
-	failedPoints, err := t.createHeightProfile(ctx, lat, lon, side, stride, imgRgba,
+	failedPoints, err := t.sampleGrid(ctx, step, sampler(step), imgRgba,
 		func(point *Point, i interface{}, index int) error {
 			if elevations != nil {
 				if point.X < step && point.Y < step && point.Elevation != NoElevationData {
@@ -324,15 +360,15 @@ func (t *Generator) CreateHeightMapImage(ctx context.Context, lat, lon float64, 
 			return nil
 		})
 
-	log.Infof("Height profile created for coordinates (%f, %f)", lat, lon)
+	log.Infof("Height profile created for %s", desc)
 
 	if err != nil {
 		return []byte{}, err
 	}
 
 	if failedPoints > 0 {
-		log.Warnf("%d point(s) failed processing while creating the height profile for "+
-			"coordinates (%f, %f)", failedPoints, lat, lon)
+		log.Warnf("%d point(s) failed processing while creating the height profile for %s",
+			failedPoints, desc)
 	}
 
 	validResolution := conf.Width > 0 && conf.Height > 0
@@ -348,22 +384,20 @@ func (t *Generator) CreateHeightMapImage(ctx context.Context, lat, lon float64, 
 			elevations = resampleElevation(elevations, step, step, outW, outH)
 		}
 
-		return encodeElevation(elevations, outW, outH, conf.Format, geoReference(lat, lon, side, outW, outH))
+		return encodeElevation(elevations, outW, outH, conf.Format, geo(outW, outH))
 	}
 
 	var outputImg image.Image = imgRgba
 
 	if needsResize {
-		log.Infof("Resizing heightmap image for coordinates (%f, %f) to %dx%d",
-			lat, lon, conf.Width, conf.Height)
+		log.Infof("Resizing heightmap image for %s to %dx%d", desc, conf.Width, conf.Height)
 
 		outputImg = resize.Resize(uint(conf.Width), uint(conf.Height), imgRgba, resize.Lanczos3)
 	}
 
 	outW, outH := outputImg.Bounds().Dx(), outputImg.Bounds().Dy()
-	geo := geoReference(lat, lon, side, outW, outH)
 
-	encoded, err := encodeImage(outputImg, conf.Format, geo)
+	encoded, err := encodeImage(outputImg, conf.Format, geo(outW, outH))
 
 	if err != nil {
 		return []byte{}, err
@@ -488,21 +522,50 @@ dispatch:
 // waiting for it.
 func (t *Generator) createHeightProfile(ctx context.Context, lat, lon float64, side float64, stride int,
 	processFuncParam interface{}, processFunc heightProfileProcessFunc) (failedPoints int, err error) {
+	step := (int(math.Ceil(side)) + stride - 1) / stride
+
+	return t.sampleGrid(ctx, step, geodesicSquareSampler(lat, lon, stride)(step), processFuncParam, processFunc)
+}
+
+// geodesicSquareSampler places sample (row, col) row*stride meters south and
+// col*stride meters east of (lat, lon).
+func geodesicSquareSampler(lat, lon float64, stride int) func(n int) func(row, col int) (float64, float64) {
+	return func(int) func(row, col int) (float64, float64) {
+		cachedRow := -1
+		var rowLat, rowLon float64
+
+		return func(row, col int) (float64, float64) {
+			if row != cachedRow {
+				geodesic.WGS84.Direct(lat, lon, southAzimuth, float64(row*stride), &rowLat, &rowLon, nil)
+				cachedRow = row
+			}
+
+			var pLat, pLon float64
+			geodesic.WGS84.Direct(rowLat, rowLon, eastAzimuth, float64(col*stride), &pLat, &pLon, nil)
+
+			return pLat, pLon
+		}
+	}
+}
+
+// sampleGrid reads the DEM at every point of an n*n grid, whose positions are
+// given by pointAt(row, col), and invokes processFunc once per sample.
+//
+// It returns the number of samples whose processFunc call returned an error
+// (logged individually, but otherwise non-fatal) so callers can surface a
+// partial success. It checks ctx before each sample and returns ctx.Err()
+// early if canceled.
+func (t *Generator) sampleGrid(ctx context.Context, n int, pointAt func(row, col int) (float64, float64),
+	processFuncParam interface{}, processFunc heightProfileProcessFunc) (failedPoints int, err error) {
 	i := 0
 
-	side = math.Ceil(side)
-
-	for x := 0; x < int(side); x = x + stride {
-		var newLat, newLon float64
-		geodesic.WGS84.Direct(lat, lon, southAzimuth, float64(x), &newLat, &newLon, nil)
-
-		for y := 0; y < int(side); y = y + stride {
+	for row := 0; row < n; row++ {
+		for col := 0; col < n; col++ {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return failedPoints, ctxErr
 			}
 
-			var pLat, pLon float64
-			geodesic.WGS84.Direct(newLat, newLon, eastAzimuth, float64(y), &pLat, &pLon, nil)
+			pLat, pLon := pointAt(row, col)
 
 			if t.SrtmDownloader != nil {
 				_, downloadErr := t.SrtmDownloader.DownloadDemFile(ctx, pLat, pLon)
@@ -525,7 +588,7 @@ func (t *Generator) createHeightProfile(ctx context.Context, lat, lon float64, s
 				e = NoElevationData
 			}
 
-			point := &Point{x / stride, y / stride, pLat, pLon, e}
+			point := &Point{row, col, pLat, pLon, e}
 			procErr := processFunc(point, processFuncParam, i)
 
 			if procErr != nil {
@@ -638,6 +701,29 @@ func formatTileDirPath(dir string, x, z, resolution int) string {
 	return dir + filePathSep + resStr + filePathSep + zStr + filePathSep + xStr
 }
 
+// tileCorner returns the WGS84 (lat, lon) of the Web Mercator tile-grid
+// point (x, y) at zoom z; fractional x/y address points inside a tile.
+func tileCorner(z int, x, y float64) (lat, lon float64) {
+	n := math.Exp2(float64(z))
+	lon = x/n*360 - 180
+	lat = math.Atan(math.Sinh(math.Pi*(1-2*y/n))) * 180 / math.Pi
+
+	return lat, lon
+}
+
+// tileSamplePoint is the center of cell (row, col) of an n*n grid laid over
+// Web Mercator tile z/x/y. Rows run south, columns east.
+func tileSamplePoint(z, x, y, n, row, col int) (lat, lon float64) {
+	return tileCorner(z, float64(x)+(float64(col)+0.5)/float64(n), float64(y)+(float64(row)+0.5)/float64(n))
+}
+
+// tileGroundWidthMeters is the east-west ground width of a zoom-z Web
+// Mercator tile at latitude lat: the equatorial width shrinks by cos(lat).
+func tileGroundWidthMeters(z int, lat float64) float64 {
+	return calculateTileSizeKm(z) * 1000 * math.Cos(lat*math.Pi/180)
+}
+
+// calculateTileSizeKm is the width of a zoom-level tile at the equator.
 func calculateTileSizeKm(zoomLevel int) float64 {
 	const earthCircumferenceKm = 40075.0
 	return earthCircumferenceKm / math.Exp2(float64(zoomLevel))
